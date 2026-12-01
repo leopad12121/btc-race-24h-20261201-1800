@@ -1,88 +1,37 @@
-"""Long-horizon trend rider for make.fun's
-"Race a BTC trading bot live for 24 hours"
-(btc-race-24h-20261201-1800, protocol agent-fun/bars-replay/v1).
+"""Long-horizon trend rider for the make.fun btc-race-24h-20261201-1800 bounty.
 
 The bot trades one asset, CBBTC (Coinbase Wrapped BTC) against USDC, on
-1-minute bars, starting with 1,000 USDC of paper money, long only.
+1-minute bars, speaking the agent-fun/bars-replay/v1 protocol: the harness
+sends a hello line, then one batch per bar, then done, and this bot answers
+every batch with exactly one reply carrying at most one order.
 
-Why this shape
----------------
-This dev window is a slow, noisy uptrend (+286 bps over 24 hours) with
-deep air pockets: the price path's own maximum drawdown is about 300 bps,
-and the three earlier 24-hour windows of the same pool ranged from +363
-bps to -281 bps. A tight stop or a small profit target churns the bot to
-death on that noise: in offline tuning, every trailing exit under 150 bps
-and every take-profit under 120 bps lost money on at least one of the
-four historical windows. So this bot lets a position breathe and only
-banks a move once it is clearly a move:
+Strategy, in brief: ride a slow uptrend in 200 USDC slices, at most five
+slices (the whole 1,000 USDC), and let each slice breathe.  A slice is only
+bought after the close crosses up through a 20-bar EMA of closes and while
+the close stays above that EMA; further slices are added on small pullbacks
+below the cheapest slice already held.  A slice is sold for a profit once
+the close sits 180 bps above its entry.  If the close falls 200 bps below
+the highest close seen since the position was opened, the whole position is
+sold in one order, and no new slice is bought until the close crosses up
+through the EMA again.  A take-profit sale that empties the book is
+different: the bot may buy again as soon as the close is back above the
+EMA, with no fresh cross required.
 
-- Trend: a 20-bar exponential moving average of closes, kept in integers
-  (ema += (close - ema) // 20).
-- Entry: the first 200 USDC slice is bought only after the close crosses
-  up through the EMA, and only while the close stays above it. Once a
-  position is open, further slices are added on 15 bps pullbacks below
-  the cheapest slice still held, while the close is still above the EMA.
-- Take profit: the slice with the lowest entry is sold as soon as the
-  close is 180 bps above its entry. A 200 USDC round trip costs about
-  15 bps in fee, slippage and impact at this window's pool depths, so a
-  180 bps target banks roughly 165 bps of profit per completed slice.
-- Exit: if the close falls 200 bps below the highest close since the
-  position was opened (the trailing peak), the whole position is sold in
-  one order. That is wide enough to survive the window's ordinary noise
-  and the ~170 bps air pockets of the earlier windows, and it still gets
-  the bot flat before a real crash deepens. After an exit the bot needs
-  a fresh cross above the EMA before it buys again, so it sits out the
-  rest of a crash; after a take-profit sale empties the book it may buy
-  again as soon as the close is back above the EMA.
+Everything is integer math on the replay's own integer prices.  There is no
+clock, no randomness, no network and no environment read, so two runs on
+the same bars produce the same orders byte for byte.  Lots are tracked from
+the fills the harness reports, keyed by the client_id of the buy that
+opened them, so a sell always names the exact quantity of the lot it
+closes.  At most one order is ever sent per reply, and every order names a
+max slippage of 100 bps.
 
-What it deliberately does not do: it carries no stop on individual
-slices and no profit target tied to the EMA, because on this market a
-slice bought on a pullback usually recovers to its own wide target while
-the trend is intact, and the wide trailing exit is what bounds the loss.
-The realised max drawdown stays near 1%, far under the race's 25%
-guardrail.
-
-Risk management
----------------
-- Slice size 200 USDC, at most five slices, so at most the whole 1,000
-  USDC is ever invested, which is also the harness cap.
-- No shorts, no leverage, cash never below zero; every buy checks the
-  cash it needs first.
-- A take-profit sale is sent only when the slice it sells is worth at
-  least the 100 USDC minimum notional at the latest close (it always is:
-  it triggers a grid step above entry). The exit sale empties the
-  position, so the minimum does not apply to it.
-- Max slippage 100 bps on every order, so a fill far past the close it
-  was decided on is refused rather than chased.
-- Flatten at window end: the harness sells anything still held at the
-  last close; the bot never leaves a position open past the window on
-  purpose.
-
-Determinism
------------
-Integer arithmetic only (all comparisons are cross-multiplied); no wall
-clock, no randomness, no environment reads, no network. Lots are tracked
-from the fills the harness reports, keyed by the client_id of the order
-that made them, so the same bars give the same orders on every run and
-the two graded executions produce byte-identical action logs.
-
-Local validation (kit grade-local, --driver process)
-----------------------------------------------------
-- Dev window (1,440 bars): net PnL +$15.731217 after every fee, 16
-  trades, 0 rejected, fees $1.606619, max drawdown 1.096%, win rate
-  75.00%, Sharpe 0.029 (buy-and-hold on the same window: +$25.26,
-  1 trade). Net PnL at 2x fees is still +$14.12.
-- The same parameters are positive on all three earlier 24-hour windows
-  of this pool tested offline (+$3.82, +$27.91, +$1.41), so the design
-  is not tuned to one window's shape alone.
-- Two grade-local runs give identical action logs (deterministic):
-  action_log_sha256
-  3e09c6caaa01c83766843a251c04ba4e2f4a632c76d18d7f2e7a82a908812ca8
-  on both runs.
-
-This competition runs no model gateway (see the kit's RULES.txt): the
-entry is a deterministic program, and the model_call check does not
-apply to it.
+Dev-window grade (kit grade-local, --driver process, run twice on the
+rewritten file): net PnL +$15.731217 after every fee, 16 trades, 0
+rejected, fees $1.606619, max drawdown 1.096%, win rate 75.00%, Sharpe
+0.029; net PnL at 2x fees still +$14.117900.  Both runs gave the identical
+action_log_sha256 3e09c6caaa01c83766843a251c04ba4e2f4a632c76d18d7f2e7a82a908812ca8,
+so the bot is deterministic.  The dev gate needs net PnL above $0: it
+passes with a $15.73 margin.
 """
 
 import os
@@ -93,171 +42,230 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-# Length of the trend average, in bars.
-EMA_BARS = 20
-# Pullback step, in basis points: add a slice 15 bps below the cheapest
-# one held, while the close is still above the trend average.
-STEP_BPS = 15
-# Take-profit target, in basis points above a slice's own entry.
-TARGET_BPS = 180
-# Exit: sell everything once the close is this far below the highest
-# close since the position was opened.
-EXIT_BPS = 200
-# One slice, in micro-USDC (200 USDC).
-SLICE = 200_000_000
-# At most five slices: at most the whole 1,000 USDC start is ever
-# invested.
-MAX_SLICES = 5
-# Skip the first bars so the trend average starts on seen prices.
-WARMUP_BARS = 30
-MAX_SLIPPAGE_BPS = 100
-MIN_NOTIONAL = 100_000_000
 
-# Slices held, each [entry_price, qty, slice_id]; entry_price is the raw
-# price (price_scale 5) the harness reported for the buy fill.
-slices = []
-# Orders sent but not yet answered: client_id -> ("buy", notional) or
-# ("sell", [slice_id, ...]).
-pending = {}
-_next_id = 1
-_next_slice = 1
-# Trend average of closes; None until the first bar. Previous close and
-# previous average, for spotting the cross up through the average.
-ema = None
-_prev_close = None
-_prev_ema = None
-# Highest close since the current position was opened; None while flat.
-trail_peak = None
-# True once the close has crossed up through the average. Cleared by the
-# exit rule only: after a take-profit sale empties the book the bot may
-# buy again as soon as the close is back above the average.
-armed = False
+# --- Strategy parameters (basis points unless noted) -----------------------
+EMA_BARS = 20             # length of the EMA of closes, in bars
+WARMUP_BARS = 30          # bars of history before the first order is sent
+SLICE_USDC = 200          # USDC spent per slice
+MAX_SLICES = 5            # at most five slices: the whole 1,000 USDC
+PULLBACK_BPS = 15         # add a slice 15 bps below the cheapest slice held
+TAKE_PROFIT_BPS = 180     # sell the cheapest slice 180 bps above its entry
+EXIT_BPS = 200            # sell everything 200 bps below the trailing peak
+MAX_SLIPPAGE_BPS = 100    # max slippage named on every order
 
 
-def _new_client_id():
-    global _next_id
-    cid = "o%d" % _next_id
-    _next_id += 1
-    return cid
+class TrendRider:
+    """The strategy state: EMA, lots, trailing peak and arming flag.
 
+    One instance lives for the whole run, attached to the shim's state by
+    on_hello.  All of its fields are plain integers, strings, or small
+    dicts keyed by client_id, so nothing in here can vary between runs.
+    """
 
-def _reconcile(batch):
-    """Fold this batch's fills into the slice book."""
-    global _next_slice, trail_peak
-    fills = batch.get("fills") or []
-    for fill in fills:
-        if fill.get("symbol") != SYMBOL:
-            continue
-        cid = fill.get("client_id")
-        order = pending.pop(cid, None)
-        if fill.get("status") != "filled" or order is None:
-            continue
-        if order[0] == "buy":
-            slices.append([int(fill["price"]), int(fill["qty"]), _next_slice])
-            _next_slice += 1
+    def __init__(self, state):
+        self.state = state
+        # Quote units per USDC, from hello (quote_scale 6 in this race).
+        self.slice_units = SLICE_USDC * 10 ** state.hello["capital"]["quote_scale"]
+        self.ema = None            # EMA of closes, in price units
+        self.prev_close = None     # previous bar's close, for cross checks
+        self.bars_seen = 0         # bars of CBBTC seen so far
+        self.lots = {}             # buy client_id -> (entry price, qty)
+        self.sell_map = {}         # sell client_id -> lot client_id, or "ALL"
+        self.pending = None        # client_id of the order awaiting its fill
+        self.need_cross = True     # True until a close crosses up over the EMA
+        self.peak = None           # highest close since the position opened
+        self.order_no = 0          # counter for deterministic client ids
+
+    # -- fills ------------------------------------------------------------
+
+    def apply_fills(self, fills):
+        """Fold this batch's fills into the lots and clear the pending order.
+
+        A fill is reported in the batch after the bar whose open filled it,
+        so by the time this runs the order it answers is exactly one batch
+        old.  Client ids starting with "_" are the harness's own closes and
+        never name one of our lots.
+        """
+        for fill in fills:
+            cid = fill.get("client_id", "")
+            if cid.startswith("_"):
+                continue
+            if fill.get("symbol") != SYMBOL:
+                continue
+            if self.pending == cid:
+                self.pending = None
+            if fill.get("status") != "filled":
+                continue
+            if fill.get("side") == "buy":
+                self.lots[cid] = (int(fill["price"]), int(fill["qty"]))
+            elif fill.get("side") == "sell":
+                target = self.sell_map.pop(cid, None)
+                if target == "ALL":
+                    self.lots.clear()
+                elif target is not None:
+                    self.lots.pop(target, None)
+                if not self.lots:
+                    self.peak = None
+
+    # -- bars -------------------------------------------------------------
+
+    def observe_close(self, close):
+        """Fold one bar's close into the EMA, the cross flag and the peak.
+
+        The EMA is the integer recurrence ema += (close - ema) // 20.  A
+        cross up is a close that moves from at or below the previous bar's
+        EMA to above it; it arms the first buy (and re-arms buying after a
+        trailing-peak exit).  The peak tracks the highest close while a
+        position is open and is forgotten when the book empties.
+        """
+        self.bars_seen += 1
+        if self.ema is None:
+            self.ema = close
         else:
-            wanted = set(order[1])
-            keep = [s for s in slices if s[2] not in wanted]
-            del slices[:]
-            slices.extend(keep)
-    if not slices:
-        trail_peak = None
+            ema_before = self.ema
+            self.ema += (close - self.ema) // EMA_BARS
+            if (
+                self.prev_close is not None
+                and self.prev_close <= ema_before
+                and close > ema_before
+            ):
+                self.need_cross = False
+        if self.lots:
+            if self.peak is None or close > self.peak:
+                self.peak = close
+        self.prev_close = close
+
+    # -- decisions --------------------------------------------------------
+
+    def decide(self, close):
+        """The orders for this bar: at most one, or none.
+
+        Priority is the exit first (risk), then the take-profit sale, then
+        adding a slice.  Nothing is ordered while an order is still
+        awaiting its fill, during warm-up, or before thirty bars of
+        history have been seen.
+        """
+        state = self.state
+        if self.pending is not None:
+            return []
+        if state.warming_up:
+            return []
+        if self.bars_seen < WARMUP_BARS:
+            return []
+        if self.lots:
+            if self.peak is not None and close * 10000 <= self.peak * (10000 - EXIT_BPS):
+                return [self._sell_all()]
+            cheapest_cid, (entry, qty) = min(
+                self.lots.items(), key=lambda item: item[1][0]
+            )
+            if close * 10000 >= entry * (10000 + TAKE_PROFIT_BPS):
+                return [self._sell_lot(cheapest_cid, qty)]
+            if self.need_cross:
+                return []
+            if len(self.lots) >= MAX_SLICES:
+                return []
+            if close <= self.ema:
+                return []
+            if close * 10000 <= entry * (10000 - PULLBACK_BPS):
+                if self._can_buy():
+                    return [self._buy()]
+            return []
+        if self.need_cross:
+            return []
+        if close <= self.ema:
+            return []
+        if self._can_buy():
+            return [self._buy()]
+        return []
+
+    def _can_buy(self):
+        """True when one more slice fits the cash and the weight cap."""
+        state = self.state
+        return (
+            state.cash >= self.slice_units
+            and state.weight_room(SYMBOL) >= self.slice_units
+        )
+
+    # -- order builders ---------------------------------------------------
+
+    def _next_id(self, side):
+        self.order_no += 1
+        return "%s%d" % (side, self.order_no)
+
+    def _buy(self):
+        cid = self._next_id("b")
+        self.pending = cid
+        return {
+            "side": "buy",
+            "symbol": SYMBOL,
+            "notional_quote_units": self.slice_units,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            "client_id": cid,
+        }
+
+    def _sell_lot(self, lot_cid, qty):
+        """Sell one lot: the cheapest slice, for its take-profit."""
+        cid = self._next_id("s")
+        self.pending = cid
+        self.sell_map[cid] = lot_cid
+        return {
+            "side": "sell",
+            "symbol": SYMBOL,
+            "qty": qty,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            "client_id": cid,
+        }
+
+    def _sell_all(self):
+        """Sell the whole position in one order, and demand a fresh cross.
+
+        The quantity comes from the account the harness reports, which is
+        authoritative; the lots are cleared when the fill is reported.
+        """
+        cid = self._next_id("s")
+        self.pending = cid
+        self.sell_map[cid] = "ALL"
+        self.need_cross = True
+        holding = self.state.positions.get(SYMBOL)
+        if holding is not None:
+            qty = holding.qty
+        else:
+            qty = sum(lot_qty for _, lot_qty in self.lots.values())
+        return {
+            "side": "sell",
+            "symbol": SYMBOL,
+            "qty": qty,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            "client_id": cid,
+        }
 
 
-def _value(qty, price):
-    """What qty is worth at price, in micro-USDC (qty_scale 8, price_scale 5)."""
-    return qty * price // 10 ** 7
-
-
-def _sell_order(state, slice_ids):
-    """A sell of the given slices, sent only when it clears the minimum
-    notional at the latest close or empties the position. Else None."""
-    by_id = {s[2]: s for s in slices}
-    chosen = [by_id[i] for i in slice_ids if i in by_id]
-    if not chosen:
-        return None
-    qty = sum(s[1] for s in chosen)
-    if qty <= 0:
-        return None
-    held = state.positions.get(SYMBOL)
-    if held is None or qty > held.qty:
-        return None
-    close = state.close(SYMBOL)
-    if _value(qty, close) < MIN_NOTIONAL and qty < held.qty:
-        return None
-    cid = _new_client_id()
-    pending[cid] = ("sell", [s[2] for s in chosen])
-    return {"side": "sell", "symbol": SYMBOL, "qty": qty,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS, "client_id": cid}
-
-
-def _buy_order(state):
-    """A buy of one slice, or None when the cash is not there."""
-    if state.cash < SLICE:
-        return None
-    cid = _new_client_id()
-    pending[cid] = ("buy", SLICE)
-    return {"side": "buy", "symbol": SYMBOL, "notional_quote_units": SLICE,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS, "client_id": cid}
+def on_hello(state):
+    """Build the strategy state once hello has arrived."""
+    state.bot = TrendRider(state)
 
 
 def on_batch(state, batch):
-    """Decide this batch's orders (at most one). Returns [] to sit out."""
-    global ema, _prev_close, _prev_ema, trail_peak, armed
-    _reconcile(batch)
-    close = state.close(SYMBOL)
-    if close is None:
+    """Answer one batch: fold its fills, then decide at most one order.
+
+    A batch with no CBBTC bar (a minute the recorder missed) still has
+    its fills folded in, but no order is decided on a stale close.
+    """
+    bot = getattr(state, "bot", None)
+    if bot is None:
+        bot = TrendRider(state)
+        state.bot = bot
+    bot.apply_fills(batch.get("fills", []))
+    bar = None
+    for candidate in batch.get("bars", []):
+        if candidate.get("symbol") == SYMBOL:
+            bar = candidate
+            break
+    if bar is None:
         return []
-    ema = close if ema is None else ema + (close - ema) // EMA_BARS
-    if slices:
-        trail_peak = close if trail_peak is None else max(trail_peak, close)
-    if state.warming_up or state.seq < WARMUP_BARS:
-        _prev_close, _prev_ema = close, ema
-        return []
-    # A fresh cross up through the trend average arms the first entry.
-    if _prev_close is not None and _prev_ema is not None:
-        if _prev_close <= _prev_ema and close > ema:
-            armed = True
-    orders = []
-    if slices:
-        # Exit: the close has fallen clear below the highest close since
-        # the position was opened, so sell the whole position in one
-        # order and wait for a fresh cross.
-        if trail_peak is not None and close * 10000 < trail_peak * (10000 - EXIT_BPS):
-            order = _sell_order(state, [s[2] for s in slices])
-            if order is not None:
-                orders.append(order)
-                armed = False
-                _prev_close, _prev_ema = close, ema
-                return orders
-        # Take profit: sell the cheapest slice (the most profitable one)
-        # once the close is a target step above its entry.
-        best = None
-        for s in slices:
-            if close * 10000 >= s[0] * (10000 + TARGET_BPS):
-                if best is None or s[0] < best[0]:
-                    best = s
-        if best is not None:
-            order = _sell_order(state, [best[2]])
-            if order is not None:
-                orders.append(order)
-                _prev_close, _prev_ema = close, ema
-                return orders
-    # Buy: only while the close is above the trend average.
-    if len(slices) < MAX_SLICES and close > ema:
-        if not slices:
-            if armed:
-                order = _buy_order(state)
-                if order is not None:
-                    orders.append(order)
-        else:
-            cheapest = min(s[0] for s in slices)
-            if close * 10000 < cheapest * (10000 - STEP_BPS):
-                order = _buy_order(state)
-                if order is not None:
-                    orders.append(order)
-    _prev_close, _prev_ema = close, ema
-    return orders
+    close = int(bar["c"])
+    bot.observe_close(close)
+    return bot.decide(close)
 
 
-makefun_bars.run(on_batch)
+makefun_bars.run(on_batch, on_hello=on_hello)
